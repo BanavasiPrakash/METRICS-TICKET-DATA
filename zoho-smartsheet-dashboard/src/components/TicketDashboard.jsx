@@ -12,8 +12,8 @@ const HOLD_STATUS_COL_ID = 1003;
 const ESCALATED_STATUS_COL_ID = 1004;
 const UNASSIGNED_STATUS_COL_ID = 1005;
 const IN_PROGRESS_STATUS_COL_ID = 1006;
-// const backendurl = "http://localhost:5000";
-const backendurl = "https://ticket-backend-code.onrender.com";
+const backendurl = "http://localhost:5000";
+// const backendurl = "https://ticket-backend-code.onrender.com";
 const CANDIDATES_PER_PAGE = 15;
 
 
@@ -204,6 +204,16 @@ function TicketDashboard() {
     const saved = localStorage.getItem("ticketDashboardMembers");
     return saved ? JSON.parse(saved) : [];
   });
+
+ const [metricsRows, setMetricsRows] = useState(() => {
+  const saved = localStorage.getItem("ticketMetricsRows");
+  try {
+    return saved ? JSON.parse(saved) : [];
+  } catch {
+    return [];
+  }
+});
+
   const [departmentViewEnabled, setDepartmentViewEnabled] = useState(false)
   const [departmentMembersMap, setDepartmentMembersMap] = useState({});
   const [selectedDepartments, setSelectedDepartments] = useState([]);
@@ -331,33 +341,39 @@ function TicketDashboard() {
 
   // Function to fetch dashboard data (agents/ticket counts etc.) and update state + cache
   const fetchDashboardData = async () => {
-    setLoading(true);
-    try {
-      const res = await fetch(
-        `${backendurl}/api/zoho-assignees-with-ticket-counts`
-      );
-      if (res.ok) {
-        const data = await res.json();
-        setMembersData(data.members || []);
-        setUnassignedTicketNumbers(data.unassignedTicketNumbers || []);
-        localStorage.setItem(
-          "ticketDashboardMembers",
-          JSON.stringify(data.members || [])
-        );
-        localStorage.setItem(
-          "ticketDashboardRows",
-          JSON.stringify(data.members || [])
-        );
-        localStorage.setItem(
-          "unassignedTicketNumbers",
-          JSON.stringify(data.unassignedTicketNumbers || [])
-        );
-      }
-    } catch {
-      // Optional: set error state
+  setLoading(true);
+  try {
+    // 1) main counts + cache active tickets
+    const res = await fetch(`${backendurl}/api/zoho-assignees-with-ticket-counts`);
+    if (res.ok) {
+      const data = await res.json();
+      setMembersData(data.members || []);
+      setUnassignedTicketNumbers(data.unassignedTicketNumbers || []);
+      localStorage.setItem("ticketDashboardMembers", JSON.stringify(data.members || []));
+      localStorage.setItem("ticketDashboardRows", JSON.stringify(data.members || []));
+      localStorage.setItem("unassignedTicketNumbers", JSON.stringify(data.unassignedTicketNumbers || []));
     }
-    setLoading(false);
-  };
+
+    // 2) metrics for active tickets (uses cachedActiveTickets on backend)
+    // 2) metrics for active tickets (uses cachedActiveTickets on backend)
+const mRes = await fetch(`${backendurl}/api/ticket-metrics-simple`);
+if (mRes.ok) {
+  const mData = await mRes.json();
+  const rows = mData.rows || [];
+  setMetricsRows(rows);
+  localStorage.setItem("ticketMetricsRows", JSON.stringify(rows));
+} else {
+  setMetricsRows([]);
+  localStorage.removeItem("ticketMetricsRows");
+}
+
+  } catch {
+    // Optional: set error state
+    setMetricsRows([]);
+  }
+  setLoading(false);
+};
+
 
   // Load dashboard data on mount and refresh every 5 minutes
   useEffect(() => {
@@ -1055,7 +1071,7 @@ function TicketDashboard() {
             alignItems: "center",
             justifyContent: "space-between",
             position: "relative",
-            padding: "10px 20px",
+            padding: "0px 20px",
           }}
         >
           {/* Left logo */}
@@ -1114,7 +1130,7 @@ function TicketDashboard() {
             alignItems: "center",
             justifyContent: "space-between",
             width: "100%",
-            padding: "10px 20px",
+            padding: "0px 20px",
           }}
         >
           {/* Spacer */}
@@ -1293,7 +1309,7 @@ function TicketDashboard() {
                   options={departmentDropdownOptions}
                   value={selectedDepartments}
                   onChange={setSelectedDepartments}
-                  placeholder="DEPARTMENTS"
+                  placeholder="DEPARTMENT"
                   styles={selectStyles}
                   menuPortalTarget={document.body}
                   isSearchable
@@ -1326,7 +1342,7 @@ function TicketDashboard() {
                 <button
                   className="dropbtn"
                   style={{
-                    width: "60px",
+                    width: "80px",
                     height: "40px",
                     borderRadius: "18px",
                     border: "1px solid #5e7ce4",
@@ -1339,7 +1355,7 @@ function TicketDashboard() {
                   onClick={() => setShowTimeDropdown(!showTimeDropdown)}
                   onBlur={() => setTimeout(() => setShowTimeDropdown(false), 200)}
                 >
-                  TIME
+                  TABLES
                 </button>
 
                 {/* Time filter checkboxes for ticket age buckets */}
@@ -1437,6 +1453,21 @@ function TicketDashboard() {
                       />
                       Status-Pending
                     </label>
+<label style={{ display: "flex", alignItems: "center", padding: "5px 0", cursor: "pointer" }}>
+  <input
+    type="checkbox"
+    checked={selectedAges.includes("metrics")}
+    onChange={e => {
+      setSelectedAges(prev =>
+        e.target.checked
+          ? [...prev, "metrics"]
+          : prev.filter(v => v !== "metrics")
+      );
+    }}
+    style={{ marginRight: 8 }}
+  />
+  Metrics Data
+</label>
 
 
 
@@ -1476,20 +1507,23 @@ function TicketDashboard() {
 
         {/* Conditional rendering: show AgentTicketAgeTable if age filter selected, else show department grids */}
         {selectedAges.length > 0 || departmentViewEnabled ? (
-          <AgentTicketAgeTable
-            membersData={filteredMembers}
-            selectedAges={selectedAges}
-            selectedStatuses={selectedStatuses}
-            onClose={() => setSelectedAges([])}
-            showTimeDropdown={showTimeDropdown}
-            selectedDepartmentId={currentDepartments && currentDepartments[0]?.value}
-            selectedAgentNames={
-              currentDepartments && selectedDeptAgents[currentDepartments[0]?.value] || []
-            }
-            departmentsMap={departmentsMap}
-            departmentViewEnabled={departmentViewEnabled}
-            setDepartmentViewEnabled={setDepartmentViewEnabled}
-          />
+  <AgentTicketAgeTable
+  membersData={filteredMembers}
+  metricsRows={metricsRows}          // NEW
+  selectedAges={selectedAges}
+  selectedStatuses={selectedStatuses}
+  onClose={() => setSelectedAges([])}
+  showTimeDropdown={showTimeDropdown}
+  selectedDepartmentId={currentDepartments && currentDepartments[0]?.value}
+  selectedAgentNames={
+    currentDepartments && selectedDeptAgents[currentDepartments[0]?.value] || []
+  }
+  departmentsMap={departmentsMap}
+  departmentViewEnabled={departmentViewEnabled}
+  setDepartmentViewEnabled={setDepartmentViewEnabled}
+/>
+
+
         ) : (
           departmentGrids
         )}

@@ -169,6 +169,79 @@ function formatDate(dateString) {
   }
 }
 
+/* -------- Metrics cache + helper ---------- */
+
+let cachedActiveTickets = []; // only Open / On Hold / In Progress / Escalated
+let agentIdToName = {};       // global map: id -> name for metrics
+
+async function fetchTicketMetricsForTickets(accessToken, tickets) {
+  const metricsPromises = tickets.map((t) =>
+    limiter
+      .schedule(() =>
+        axios.get(`https://desk.zoho.com/api/v1/tickets/${t.id}/metrics`, {
+          headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
+        })
+      )
+      .then((res) => ({ ticket: t, metrics: res.data }))
+      .catch(() => null)
+  );
+
+  const results = await Promise.all(metricsPromises);
+
+  const rows = [];
+  for (const item of results) {
+    if (!item) continue;
+    const { ticket, metrics } = item;
+
+    const assigneeIdStr = ticket.assigneeId ? String(ticket.assigneeId) : "";
+    const nameFromMap = assigneeIdStr && agentIdToName[assigneeIdStr];
+
+    const agentName =
+      nameFromMap ||
+      (ticket.assignee &&
+        (ticket.assignee.displayName ||
+         ticket.assignee.fullName ||
+         ticket.assignee.name ||
+         ticket.assignee.email)) ||
+      ticket.assigneeName ||
+      "";
+
+    // NEW: resolve department for this ticket
+    const dept = departmentList.find((d) => d.id === ticket.departmentId);
+    const departmentId = ticket.departmentId || "";
+    const departmentName = dept ? dept.name : "";
+
+    rows.push({
+      ticketNumber: ticket.ticketNumber || ticket.id,
+      status: ticket.status || "",
+      agentName,
+      createdTime: ticket.createdTime || "",
+
+      // time metrics
+      firstResponseTime: metrics.firstResponseTime || "",
+      totalResponseTime: metrics.totalResponseTime || "",
+      resolutionTime: metrics.resolutionTime || "",
+
+      // NEW department info
+      departmentId,
+      departmentName,
+
+      responseCount: metrics.responseCount || "",
+      outgoingCount: metrics.outgoingCount || "",
+      threadCount: metrics.threadCount || "",
+      reopenCount: metrics.reopenCount || "",
+      reassignCount: metrics.reassignCount || "",
+      stagingData: Array.isArray(metrics.stagingData) ? metrics.stagingData : [],
+      agentsHandled: Array.isArray(metrics.agentsHandled) ? metrics.agentsHandled : []
+    });
+  }
+
+  return rows;
+}
+
+
+/* ---------------- EXISTING ROUTES ---------------- */
+
 app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
   try {
     let departmentIds = [];
@@ -187,12 +260,20 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
     const departmentsResp = { data: { data: departmentList } };
     const allDepartments = departmentsResp.data.data || [];
 
-    // Parallelize ALL department agent fetches
-    const deptAgentFetchPromises = allDepartments.map(dep =>
+    // cache active (non-closed) tickets for metrics endpoint
+    const activeStatuses = ["open", "on hold", "in progress", "escalated"];
+    cachedActiveTickets = tickets.filter((t) =>
+      activeStatuses.includes((t.status || "").toLowerCase())
+    );
+
+    // department → agent names (for dept dropdown)
+    const deptAgentFetchPromises = allDepartments.map((dep) =>
       getAllAgentsForDepartment(dep.id, accessToken)
-        .then(agents => agents.map(
-          (a) => a.displayName || a.fullName || a.name || a.email || "Unknown"
-        ))
+        .then((agents) =>
+          agents.map(
+            (a) => a.displayName || a.fullName || a.name || a.email || "Unknown"
+          )
+        )
         .catch(() => [])
     );
     const deptAgentNamesArray = await Promise.all(deptAgentFetchPromises);
@@ -201,17 +282,25 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
       deptAgentNameMap[dep.id] = deptAgentNamesArray[idx];
     });
 
-    // Parallelize missing user fetches
-    const allAssigneeIds = new Set(tickets.map((t) => t.assigneeId).filter(Boolean));
+    // fetch missing users by id
+    const allAssigneeIds = new Set(
+      tickets.map((t) => t.assigneeId).filter(Boolean)
+    );
     const knownUserIds = new Set(users.map((u) => u.id));
-    const missingUserIds = Array.from(allAssigneeIds).filter((id) => !knownUserIds.has(id));
+    const missingUserIds = Array.from(allAssigneeIds).filter(
+      (id) => !knownUserIds.has(id)
+    );
     if (missingUserIds.length > 0) {
-      const missingUserPromises = missingUserIds.map(
-        id => limiter.schedule(() =>
-          axios.get(`https://desk.zoho.com/api/v1/users/${id}`, {
-            headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
-          }).then(res => res.data).catch(() => null)
-        )
+      const missingUserPromises = missingUserIds.map((id) =>
+        limiter
+          .schedule(() =>
+            axios
+              .get(`https://desk.zoho.com/api/v1/users/${id}`, {
+                headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
+              })
+              .then((res) => res.data)
+          )
+          .catch(() => null)
       );
       const missingUsers = await Promise.all(missingUserPromises);
       users = users.concat(missingUsers.filter(Boolean));
@@ -325,9 +414,9 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
               ticketNumber
             );
           else if (ageDays >= 8 && ageDays < 16)
-            agingCounts[normalizedStatus + "BetweenEightAndFifteenDaysTickets"].push(
-              ticketNumber
-            );
+            agingCounts[
+              normalizedStatus + "BetweenEightAndFifteenDaysTickets"
+            ].push(ticketNumber);
           else if (ageDays >= 16)
             agingCounts[normalizedStatus + "OlderThanFifteenDaysTickets"].push(
               ticketNumber
@@ -339,7 +428,9 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
             agingCounts.openBetweenOneAndFifteenDaysTickets.push(ticketNumber);
           } else if (ageDays >= 16 && ageDays < 31) {
             agingCounts.openBetweenSixteenAndThirtyDaysCount++;
-            agingCounts.openBetweenSixteenAndThirtyDaysTickets.push(ticketNumber);
+            agingCounts.openBetweenSixteenAndThirtyDaysTickets.push(
+              ticketNumber
+            );
           } else if (ageDays > 30) {
             agingCounts.openOlderThanThirtyDaysCount++;
             agingCounts.openOlderThanThirtyDaysTickets.push(ticketNumber);
@@ -350,7 +441,9 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
             agingCounts.holdBetweenOneAndFifteenDaysTickets.push(ticketNumber);
           } else if (ageDays >= 16 && ageDays < 31) {
             agingCounts.holdBetweenSixteenAndThirtyDaysCount++;
-            agingCounts.holdBetweenSixteenAndThirtyDaysTickets.push(ticketNumber);
+            agingCounts.holdBetweenSixteenAndThirtyDaysTickets.push(
+              ticketNumber
+            );
           } else if (ageDays > 30) {
             agingCounts.holdOlderThanThirtyDaysCount++;
             agingCounts.holdOlderThanThirtyDaysTickets.push(ticketNumber);
@@ -358,10 +451,14 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
         } else if (normalizedStatus === "inProgress") {
           if (ageDays >= 0 && ageDays < 16) {
             agingCounts.inProgressBetweenOneAndFifteenDaysCount++;
-            agingCounts.inProgressBetweenOneAndFifteenDaysTickets.push(ticketNumber);
+            agingCounts.inProgressBetweenOneAndFifteenDaysTickets.push(
+              ticketNumber
+            );
           } else if (ageDays >= 16 && ageDays < 31) {
             agingCounts.inProgressBetweenSixteenAndThirtyDaysCount++;
-            agingCounts.inProgressBetweenSixteenAndThirtyDaysTickets.push(ticketNumber);
+            agingCounts.inProgressBetweenSixteenAndThirtyDaysTickets.push(
+              ticketNumber
+            );
           } else if (ageDays > 30) {
             agingCounts.inProgressOlderThanThirtyDaysCount++;
             agingCounts.inProgressOlderThanThirtyDaysTickets.push(ticketNumber);
@@ -369,10 +466,14 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
         } else if (normalizedStatus === "escalated") {
           if (ageDays >= 0 && ageDays < 16) {
             agingCounts.escalatedBetweenOneAndFifteenDaysCount++;
-            agingCounts.escalatedBetweenOneAndFifteenDaysTickets.push(ticketNumber);
+            agingCounts.escalatedBetweenOneAndFifteenDaysTickets.push(
+              ticketNumber
+            );
           } else if (ageDays >= 16 && ageDays < 31) {
             agingCounts.escalatedBetweenSixteenAndThirtyDaysCount++;
-            agingCounts.escalatedBetweenSixteenAndThirtyDaysTickets.push(ticketNumber);
+            agingCounts.escalatedBetweenSixteenAndThirtyDaysTickets.push(
+              ticketNumber
+            );
           } else if (ageDays > 30) {
             agingCounts.escalatedOlderThanThirtyDaysCount++;
             agingCounts.escalatedOlderThanThirtyDaysTickets.push(ticketNumber);
@@ -385,7 +486,8 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
         if (
           currentLatest === null ||
           (typeof currentLatest === "number" && ticketNumber > currentLatest) ||
-          (typeof currentLatest === "string" && ticketNumber.localeCompare(currentLatest) > 0)
+          (typeof currentLatest === "string" &&
+            ticketNumber.localeCompare(currentLatest) > 0)
         )
           latestUnassignedTicketIdMap[assigneeId] = ticketNumber;
       }
@@ -393,10 +495,14 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
       if (isUnassignedAssignee) ticketStatusCountMap["unassigned"].unassigned++;
       else if (normalizedStatus === "escalated" || isEscalated)
         ticketStatusCountMap[assigneeId].escalated++;
-      else if (normalizedStatus === "open") ticketStatusCountMap[assigneeId].open++;
-      else if (normalizedStatus === "hold") ticketStatusCountMap[assigneeId].hold++;
-      else if (normalizedStatus === "closed") ticketStatusCountMap[assigneeId].closed++;
-      else if (normalizedStatus === "inProgress") ticketStatusCountMap[assigneeId].inProgress++;
+      else if (normalizedStatus === "open")
+        ticketStatusCountMap[assigneeId].open++;
+      else if (normalizedStatus === "hold")
+        ticketStatusCountMap[assigneeId].hold++;
+      else if (normalizedStatus === "closed")
+        ticketStatusCountMap[assigneeId].closed++;
+      else if (normalizedStatus === "inProgress")
+        ticketStatusCountMap[assigneeId].inProgress++;
     });
 
     users.push({
@@ -416,7 +522,8 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
         for (const dep of allDepartments) {
           if (
             (user.departmentIds && user.departmentIds.includes(dep.id)) ||
-            (deptAgentNameMap[dep.id] && deptAgentNameMap[dep.id].includes(candidateName))
+            (deptAgentNameMap[dep.id] &&
+              deptAgentNameMap[dep.id].includes(candidateName))
           ) {
             departmentIds.push(dep.id);
           }
@@ -430,62 +537,92 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
         const statusKeys = ["open", "hold", "inProgress", "escalated"];
         let perStatusAge = {};
         statusKeys.forEach((status) => {
-          perStatusAge[`${status}BetweenOneAndSevenDays`] = agentTickets.filter((t) => {
-            const rawStatus = (t.status || "").toLowerCase();
-            const normalized = statusMap[rawStatus] || rawStatus;
-            const ageDays = t.createdTime
-              ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
-              : null;
-            return normalized === status && ageDays !== null && ageDays < 8 && ageDays >= 0;
-          }).length;
-          perStatusAge[`${status}BetweenEightAndFifteenDays`] = agentTickets.filter((t) => {
-            const rawStatus = (t.status || "").toLowerCase();
-            const normalized = statusMap[rawStatus] || rawStatus;
-            const ageDays = t.createdTime
-              ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
-              : null;
-            return normalized === status && ageDays !== null && ageDays >= 8 && ageDays < 16;
-          }).length;
-          perStatusAge[`${status}OlderThanFifteenDays`] = agentTickets.filter((t) => {
-            const rawStatus = (t.status || "").toLowerCase();
-            const normalized = statusMap[rawStatus] || rawStatus;
-            const ageDays = t.createdTime
-              ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
-              : null;
-            return normalized === status && ageDays !== null && ageDays >= 16;
-          }).length;
-          perStatusAge[`${status}BetweenOneAndFifteenDays`] = agentTickets.filter((t) => {
-            const rawStatus = (t.status || "").toLowerCase();
-            const normalized = statusMap[rawStatus] || rawStatus;
-            const ageDays = t.createdTime
-              ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
-              : null;
-            return normalized === status && ageDays !== null && ageDays < 16 && ageDays >= 0;
-          }).length;
-          perStatusAge[`${status}BetweenSixteenAndThirtyDays`] = agentTickets.filter(
+          perStatusAge[`${status}BetweenOneAndSevenDays`] = agentTickets.filter(
             (t) => {
               const rawStatus = (t.status || "").toLowerCase();
               const normalized = statusMap[rawStatus] || rawStatus;
               const ageDays = t.createdTime
                 ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
                 : null;
-              return normalized === status && ageDays !== null && ageDays >= 16 && ageDays < 31;
+              return (
+                normalized === status &&
+                ageDays !== null &&
+                ageDays < 8 &&
+                ageDays >= 0
+              );
             }
           ).length;
-          perStatusAge[`${status}OlderThanThirtyDays`] = agentTickets.filter((t) => {
-            const rawStatus = (t.status || "").toLowerCase();
-            const normalized = statusMap[rawStatus] || rawStatus;
-            const ageDays = t.createdTime
-              ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
-              : null;
-            return normalized === status && ageDays !== null && ageDays > 30;
-          }).length;
+          perStatusAge[`${status}BetweenEightAndFifteenDays`] =
+            agentTickets.filter((t) => {
+              const rawStatus = (t.status || "").toLowerCase();
+              const normalized = statusMap[rawStatus] || rawStatus;
+              const ageDays = t.createdTime
+                ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
+                : null;
+              return (
+                normalized === status &&
+                ageDays !== null &&
+                ageDays >= 8 &&
+                ageDays < 16
+              );
+            }).length;
+          perStatusAge[`${status}OlderThanFifteenDays`] = agentTickets.filter(
+            (t) => {
+              const rawStatus = (t.status || "").toLowerCase();
+              const normalized = statusMap[rawStatus] || rawStatus;
+              const ageDays = t.createdTime
+                ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
+                : null;
+              return (
+                normalized === status && ageDays !== null && ageDays >= 16
+              );
+            }
+          ).length;
+          perStatusAge[`${status}BetweenOneAndFifteenDays`] =
+            agentTickets.filter((t) => {
+              const rawStatus = (t.status || "").toLowerCase();
+              const normalized = statusMap[rawStatus] || rawStatus;
+              const ageDays = t.createdTime
+                ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
+                : null;
+              return (
+                normalized === status &&
+                ageDays !== null &&
+                ageDays < 16 &&
+                ageDays >= 0
+              );
+            }).length;
+          perStatusAge[`${status}BetweenSixteenAndThirtyDays`] =
+            agentTickets.filter((t) => {
+              const rawStatus = (t.status || "").toLowerCase();
+              const normalized = statusMap[rawStatus] || rawStatus;
+              const ageDays = t.createdTime
+                ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
+                : null;
+              return (
+                normalized === status &&
+                ageDays !== null &&
+                ageDays >= 16 &&
+                ageDays < 31
+              );
+            }).length;
+          perStatusAge[`${status}OlderThanThirtyDays`] = agentTickets.filter(
+            (t) => {
+              const rawStatus = (t.status || "").toLowerCase();
+              const normalized = statusMap[rawStatus] || rawStatus;
+              const ageDays = t.createdTime
+                ? (now2 - new Date(t.createdTime)) / (1000 * 60 * 60 * 24)
+                : null;
+              return normalized === status && ageDays !== null && ageDays > 30;
+            }
+          ).length;
         });
         const departmentTicketCounts = {};
         departmentIds.forEach((depId) => {
           departmentTicketCounts[depId] = agentTickets.filter(
             (t) =>
-              String(t.assigneeId) === String(user.id) && t.departmentId === depId
+              String(t.assigneeId) === String(user.id) &&
+              t.departmentId === depId
           ).length;
         });
 
@@ -495,12 +632,15 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
             const createdDate = new Date(t.createdTime);
             const now = Date.now();
             const daysNotResponded = !isNaN(createdDate)
-              ? Math.floor((now - createdDate.getTime()) / (1000 * 60 * 60 * 24))
+              ? Math.floor(
+                  (now - createdDate.getTime()) / (1000 * 60 * 60 * 24)
+                )
               : null;
 
             return {
               departmentName:
-                departmentList.find((dep) => dep.id === t.departmentId)?.name || "",
+                departmentList.find((dep) => dep.id === t.departmentId)?.name ||
+                "",
               status: t.status || "",
               ticketNumber: t.ticketNumber || t.id || "",
               ticketCreated: formatDate(t.createdTime),
@@ -520,6 +660,14 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
         };
       });
 
+    // build a global id->name map for metrics
+    agentIdToName = {};
+    members.forEach((m) => {
+      if (m.id && m.name) {
+        agentIdToName[String(m.id)] = m.name;
+      }
+    });
+
     const departmentAgeBuckets = departmentList.map((dep) => {
       let count_1_7 = 0,
         count_8_15 = 0,
@@ -536,8 +684,10 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
           count_8_15 +=
             (agingCounts.openBetweenEightAndFifteenDaysTickets.length || 0) +
             (agingCounts.holdBetweenEightAndFifteenDaysTickets.length || 0) +
-            (agingCounts.inProgressBetweenEightAndFifteenDaysTickets.length || 0) +
-            (agingCounts.escalatedBetweenEightAndFifteenDaysTickets.length || 0);
+            (agingCounts.inProgressBetweenEightAndFifteenDaysTickets.length ||
+              0) +
+            (agingCounts.escalatedBetweenEightAndFifteenDaysTickets.length ||
+              0);
           count_15plus +=
             (agingCounts.openOlderThanFifteenDaysTickets.length || 0) +
             (agingCounts.holdOlderThanFifteenDaysTickets.length || 0) +
@@ -585,7 +735,11 @@ app.get("/api/zoho-departments", async (req, res) => {
         user.departmentIds.forEach((depId) => {
           if (deptUserMap[depId]) {
             const displayName =
-              user.displayName || user.fullName || user.name || user.email || "Unknown";
+              user.displayName ||
+              user.fullName ||
+              user.name ||
+              user.email ||
+              "Unknown";
             deptUserMap[depId].push(displayName);
           }
         });
@@ -622,8 +776,12 @@ app.get("/api/zoho-department-ticket-counts", async (req, res) => {
         const rawStatus = (ticket.status || "").toLowerCase();
         const normalizedStatus = statusMap[rawStatus] || "unassigned";
         const isEscalated =
-          ticket.isEscalated === true || String(ticket.escalated).toLowerCase() === "true";
-        if ((!ticket.assigneeId || ["null", "none", null].includes(ticket.assigneeId)) && normalizedStatus !== "closed") {
+          ticket.isEscalated === true ||
+          String(ticket.escalated).toLowerCase() === "true";
+        if (
+          (!ticket.assigneeId || ["null", "none", null].includes(ticket.assigneeId)) &&
+          normalizedStatus !== "closed"
+        ) {
           ticketStatusCountMap[deptId].unassigned++;
         } else if (normalizedStatus === "escalated" || isEscalated) {
           ticketStatusCountMap[deptId].escalated++;
@@ -641,14 +799,15 @@ app.get("/api/zoho-department-ticket-counts", async (req, res) => {
     const departmentTicketCounts = departmentList.map((dep) => ({
       id: dep.id,
       name: dep.name,
-      tickets: ticketStatusCountMap[dep.id] || {
-        open: 0,
-        closed: 0,
-        hold: 0,
-        escalated: 0,
-        unassigned: 0,
-        inProgress: 0,
-      },
+      tickets:
+        ticketStatusCountMap[dep.id] || {
+          open: 0,
+          closed: 0,
+          hold: 0,
+          escalated: 0,
+          unassigned: 0,
+          inProgress: 0,
+        },
     }));
     res.json({ departmentTicketCounts });
   } catch (error) {
@@ -664,6 +823,22 @@ app.get("/api/department-members/:departmentId", async (req, res) => {
     res.json({ members: agents });
   } catch (error) {
     res.status(500).json({ error: "Failed to fetch department members" });
+  }
+});
+
+/* ---------- NEW ROUTE: metrics for current active tickets ---------- */
+
+app.get("/api/ticket-metrics-simple", async (req, res) => {
+  try {
+    const accessToken = await getAccessToken();
+    const tickets = cachedActiveTickets || [];
+    if (!tickets.length) {
+      return res.json({ rows: [] });
+    }
+    const rows = await fetchTicketMetricsForTickets(accessToken, tickets);
+    res.json({ rows });
+  } catch (error) {
+    res.status(500).json({ error: "Failed to fetch ticket metrics" });
   }
 });
 

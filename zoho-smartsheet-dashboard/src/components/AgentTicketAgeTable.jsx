@@ -34,6 +34,68 @@ function formatDateWithMonthName(dateString) {
   return dateString;
 }
 
+function getDurationHMAndDays(fromDateString) {
+  if (!fromDateString) return { hm: "", days: "" };
+  const start = new Date(fromDateString);
+  if (isNaN(start)) return { hm: "", days: "" };
+  const now = new Date();
+  const diffMs = now.getTime() - start.getTime();
+  if (diffMs < 0) return { hm: "0:00", days: "0 Days" };
+  const totalSeconds = Math.floor(diffMs / 1000);
+  const days = Math.floor(totalSeconds / (24 * 3600));
+  const hours = Math.floor((totalSeconds % (24 * 3600)) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const hh = hours.toString();
+  const mm = minutes.toString().padStart(2, "0");
+  return { hm: `${hh}:${mm}`, days: `${days} Days` };
+}
+
+function fromZohoHrsToHM(hrsString) {
+  if (!hrsString) return "";
+  const m = String(hrsString).trim().match(/^(\d+):(\d{2})\s*hrs$/i);
+  if (!m) return hrsString;
+  const hours = parseInt(m[1], 10);
+  const minutes = parseInt(m[2], 10);
+  const hh = hours.toString();
+  const mm = minutes.toString().padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function zohoHrsToMinutes(hrsString) {
+  if (!hrsString) return null;
+  const m = String(hrsString).trim().match(/^(\d+):(\d{2})\s*hrs$/i);
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  return h * 60 + mm;
+}
+
+function minutesToHM(totalMinutes) {
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  return `${h}:${m.toString().padStart(2, "0")}`;
+}
+
+function minutesToDaysLabel(totalMinutes) {
+  if (totalMinutes == null || isNaN(totalMinutes)) return "";
+  const days = Math.floor(totalMinutes / (60 * 24));
+  return `${days} Days`;
+}
+
+function formatToIST(dateString) {
+  if (!dateString) return "";
+  const d = new Date(dateString);
+  if (isNaN(d)) return dateString;
+  return d.toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
 function normalizeStatus(text) {
   if (!text) return "";
   const t = text.replace(/[\s\-_]/g, "").toLowerCase();
@@ -57,6 +119,7 @@ const statusKeyMap = {
 
 export default function AgentTicketAgeTable({
   membersData,
+  metricsRows = [],
   onClose,
   selectedAges = ["fifteenDays", "sixteenToThirty", "month"],
   selectedStatuses = [],
@@ -69,12 +132,33 @@ export default function AgentTicketAgeTable({
 }) {
   const [hoveredRowIndex, setHoveredRowIndex] = useState(null);
 
+  const showMetricsTable = selectedAges.includes("metrics");
   const showPendingTable = selectedAges.includes("pending");
 
   const ageColumns = [
     { key: "fifteenDays", label: "1 - 15 Days Tickets", ageProp: "BetweenOneAndFifteenDays" },
     { key: "sixteenToThirty", label: "16 - 30 Days Tickets", ageProp: "BetweenSixteenAndThirtyDays" },
     { key: "month", label: "30+ DaysTickets", ageProp: "OlderThanThirtyDays" }
+  ];
+
+  const metricsColumns = [
+    { key: "agentName",       label: "Agent Name" },
+    { key: "ticketNumber",    label: "Ticket Number" },
+    { key: "status",          label: "Ticket Status" },
+    { key: "departmentName",  label: "Department" },
+    { key: "createdTime",     label: "Ticket Created (IST)" },
+    { key: "firstResponseTime", label: "First Response Time" },
+    { key: "totalResponseTime", label: "Total Response Time" },
+    { key: "resolutionTime",    label: "Resolution Time" },
+    { key: "threadCount",       label: "Threads" },
+    { key: "responseCount",     label: "User Response" },
+    { key: "outgoingCount",     label: "Agent Response" },
+    { key: "reopenCount",       label: "Reopens" },
+    { key: "reassignCount",     label: "Reassigns" },
+    { key: "stagingData",       label: "Staging (Status / Time)" },
+    { key: "agentsHandled",     label: "Agents (Name / Time)" },
+    { key: "avgFirstResponse",  label: "Avg First Response Time & Days" },
+    { key: "avgResolution",     label: "Avg Resolution Time & Days" }
   ];
 
   const visibleAgeColumns = ageColumns.filter(col => selectedAges.includes(col.key));
@@ -97,11 +181,10 @@ export default function AgentTicketAgeTable({
 
   const normalizedStatusKeys = (selectedStatuses && selectedStatuses.length > 0)
     ? selectedStatuses.map(st =>
-      normalizeStatus(st.value || st)
-    )
+        normalizeStatus(st.value || st)
+      )
     : [];
 
-  // CHANGE: Add 'totalTickets' after department in pendingTableColumns
   const pendingTableColumns = [
     { key: "name", label: "Agent Name" },
     { key: "department", label: "Department Name" },
@@ -116,6 +199,62 @@ export default function AgentTicketAgeTable({
     normalizedStatusKeys.length > 0
       ? new Set(normalizedStatusKeys)
       : null;
+
+  const filteredMetricsRows = useMemo(() => {
+    if (!metricsRows || !Array.isArray(metricsRows)) return [];
+    return metricsRows.filter(row => {
+      const agentOk =
+        !selectedAgentNames?.length ||
+        selectedAgentNames.includes(row.agentName);
+      const departmentOk =
+        !selectedDepartmentId ||
+        row.departmentId === selectedDepartmentId ||
+        row.departmentName === departmentsMap[selectedDepartmentId]?.name;
+      const rowStatusNorm = normalizeStatus(row.status);
+      const statusOk =
+        !normalizedStatusKeys?.length ||
+        normalizedStatusKeys.includes(rowStatusNorm);
+      return agentOk && departmentOk && statusOk;
+    });
+  }, [metricsRows, selectedAgentNames, selectedDepartmentId, departmentsMap, normalizedStatusKeys]);
+
+  const sortedMetricsRows = useMemo(() => {
+    return [...filteredMetricsRows].sort((a, b) =>
+      (a.agentName || "").localeCompare(b.agentName || "", undefined, { sensitivity: "base" })
+    );
+  }, [filteredMetricsRows]);
+
+  const agentAverageMap = useMemo(() => {
+    const acc = {};
+    sortedMetricsRows.forEach(row => {
+      const name = row.agentName || "Unknown";
+      if (!acc[name]) {
+        acc[name] = { frSum: 0, frCount: 0, resSum: 0, resCount: 0 };
+      }
+      const frMin = zohoHrsToMinutes(row.firstResponseTime);
+      if (frMin !== null) {
+        acc[name].frSum += frMin;
+        acc[name].frCount += 1;
+      }
+      const resMin = zohoHrsToMinutes(row.resolutionTime);
+      if (resMin !== null) {
+        acc[name].resSum += resMin;
+        acc[name].resCount += 1;
+      }
+    });
+    const out = {};
+    Object.entries(acc).forEach(([name, v]) => {
+      const frAvgMin = v.frCount ? Math.round(v.frSum / v.frCount) : null;
+      const resAvgMin = v.resCount ? Math.round(v.resSum / v.resCount) : null;
+      out[name] = {
+        avgFirstResponseHM: frAvgMin != null ? minutesToHM(frAvgMin) : "-",
+        avgFirstResponseMin: frAvgMin,
+        avgResolutionHM: resAvgMin != null ? minutesToHM(resAvgMin) : "-",
+        avgResolutionMin: resAvgMin
+      };
+    });
+    return out;
+  }, [sortedMetricsRows]);
 
   const pendingTableRows = useMemo(() => {
     if (!membersData || !Array.isArray(membersData)) return [];
@@ -163,7 +302,6 @@ export default function AgentTicketAgeTable({
     });
   }, [membersData, selectedDepartmentId, selectedAgentNames, normalizedStatusKeysSet, departmentsMap]);
 
-  // CHANGE: Add totalTickets field per agent group and render
   const groupedPendingRows = useMemo(() => {
     const grouped = {};
     pendingTableRows.forEach(row => {
@@ -258,7 +396,7 @@ export default function AgentTicketAgeTable({
     padding: 14,
     fontWeight: 700,
     fontFamily: baseFont,
-    borderRadius: 12,
+    borderRadius: 10,
     background: 'linear-gradient(135deg, #23272f 60%, #15171a 100%)',
     color: 'white',
     borderTop: '2px solid #1E4489',
@@ -381,7 +519,228 @@ export default function AgentTicketAgeTable({
           maxHeight: "100vh"
         }}
       >
-        {showPendingTable ? (
+        {showMetricsTable ? (
+          <div
+            style={{
+              maxHeight: "150vh",
+              overflowY: "auto",
+              overflowX: "auto"
+            }}
+          >
+            <table
+              style={{
+                width: '100%',
+                borderCollapse: 'separate',
+                borderRadius: 16,
+                fontSize: 14,
+                fontFamily: baseFont,
+                tableLayout: 'auto'
+              }}
+            >
+              <thead>
+                <tr>
+                  {metricsColumns.map(col => (
+                    <th
+                      key={col.key}
+                      style={{
+                        padding: 14,
+                        textAlign: 'center',
+                        fontWeight: 900,
+                        background: 'linear-gradient(135deg, #1E4489 70%, #1E4489 100%)',
+                        color: 'white',
+                        borderRadius: '12px 12px 0 0',
+                        borderTop: '2px solid #5375ce',
+                        borderLeft: '2px solid #6d90e5',
+                        borderBottom: '2px solid #1e2950',
+                        borderRight: '2px solid #182345',
+                        position: 'sticky',
+                        top: 0,
+                        zIndex: 2
+                      }}
+                    >
+                      {col.label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {sortedMetricsRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={metricsColumns.length}
+                      style={{
+                        textAlign: 'center',
+                        padding: 28,
+                        color: 'WHITE',
+                        fontSize: 19,
+                        background: 'linear-gradient(110deg, #181b26 80%, #16171a 100%)',
+                        borderRadius: 14
+                      }}
+                    >
+                      No metrics data available.
+                    </td>
+                  </tr>
+                ) : (
+                  (() => {
+                    const rows = [];
+                    let i = 0;
+
+                    while (i < sortedMetricsRows.length) {
+                      const agentName = sortedMetricsRows[i].agentName || "";
+                      let groupStart = i;
+                      let groupEnd = i;
+                      while (
+                        groupEnd + 1 < sortedMetricsRows.length &&
+                        (sortedMetricsRows[groupEnd + 1].agentName || "") === agentName
+                      ) {
+                        groupEnd++;
+                      }
+                      const rowSpan = groupEnd - groupStart + 1;
+                      const avg = agentAverageMap[agentName];
+
+                      for (let r = groupStart; r <= groupEnd; r++) {
+                        const row = sortedMetricsRows[r];
+                        rows.push(
+                          <tr
+                            key={row.ticketNumber || `${agentName}_${r}`}
+                            style={{
+                              background: 'linear-gradient(120deg, #16171a 82%, #232d3d 100%)',
+                              color: 'white',
+                              fontSize: 12,
+                              fontWeight: 700,
+                              borderBottom: '2px solid #2b3243'
+                            }}
+                          >
+                            {metricsColumns.map(col => {
+                              if (col.key === "agentName") {
+                                if (r === groupStart) {
+                                  return (
+                                    <td
+                                      key={col.key}
+                                      rowSpan={rowSpan}
+                                      style={centerCellStyle}
+                                    >
+                                      {agentName}
+                                    </td>
+                                  );
+                                }
+                                return null;
+                              }
+
+                              if (col.key === "stagingData") {
+                                return (
+                                  <td key={col.key} style={centerCellStyle}>
+                                    {Array.isArray(row.stagingData) && row.stagingData.length > 0 ? (
+                                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                        {row.stagingData.map((s, i2) => (
+                                          <div key={i2}>
+                                            {s.status}: {s.handledTime}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      "-"
+                                    )}
+                                  </td>
+                                );
+                              }
+
+                              if (col.key === "agentsHandled") {
+                                return (
+                                  <td key={col.key} style={centerCellStyle}>
+                                    {Array.isArray(row.agentsHandled) && row.agentsHandled.length > 0 ? (
+                                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                        {row.agentsHandled.map((a, i2) => (
+                                          <div key={i2}>
+                                            {a.agentName}: {a.handlingTime}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      "-"
+                                    )}
+                                  </td>
+                                );
+                              }
+
+                              if (col.key === "createdTime") {
+                                return (
+                                  <td key={col.key} style={centerCellStyle}>
+                                    {formatToIST(row.createdTime)}
+                                  </td>
+                                );
+                              }
+
+                              if (["firstResponseTime", "totalResponseTime", "resolutionTime"].includes(col.key)) {
+                                const metricHM = fromZohoHrsToHM(row[col.key]);
+                                const { hm: ageHM, days } = getDurationHMAndDays(row.createdTime);
+                                const topLine = metricHM || ageHM || "";
+                                const showDays = col.key === "totalResponseTime";
+                                const bottomLine = showDays ? (days || "") : "";
+                                return (
+                                  <td key={col.key} style={centerCellStyle}>
+                                    <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.2 }}>
+                                      <span>{topLine}</span>
+                                      {bottomLine && (
+                                        <span style={{ fontSize: 12 }}>
+                                          {bottomLine}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                );
+                              }
+
+                              if (col.key === "avgFirstResponse" || col.key === "avgResolution") {
+                                if (r === groupStart) {
+                                  const hm =
+                                    col.key === "avgFirstResponse"
+                                      ? avg?.avgFirstResponseHM || "-"
+                                      : avg?.avgResolutionHM || "-";
+                                  const minutes =
+                                    col.key === "avgFirstResponse"
+                                      ? avg?.avgFirstResponseMin
+                                      : avg?.avgResolutionMin;
+                                  const daysLabel = minutes != null ? minutesToDaysLabel(minutes) : "";
+                                  return (
+                                    <td
+                                      key={col.key}
+                                      rowSpan={rowSpan}
+                                      style={centerCellStyle}
+                                    >
+                                      <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.2 }}>
+                                        <span>{hm}</span>
+                                        {daysLabel && (
+                                          <span style={{ fontSize: 12 }}>{daysLabel}</span>
+                                        )}
+                                      </div>
+                                    </td>
+                                  );
+                                }
+                                return null;
+                              }
+
+                              const value = row[col.key];
+                              return (
+                                <td key={col.key} style={centerCellStyle}>
+                                  {value ?? ""}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        );
+                      }
+
+                      i = groupEnd + 1;
+                    }
+
+                    return rows;
+                  })()
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : showPendingTable ? (
           <table style={{
             width: '100%',
             borderCollapse: 'separate',
@@ -524,7 +883,6 @@ export default function AgentTicketAgeTable({
                                 textAlign: "center",
                                 display: "inline-block"
                               }}
-                              // title="Total tickets in this age range"
                             >
                               {
                                 statusOrder.reduce(
@@ -702,7 +1060,6 @@ export default function AgentTicketAgeTable({
                                 }
                               >
                                 <span
-                                  className={`agent-status-box ${statusKey}`}
                                   style={{
                                     background: "#15171a",
                                     color: "white",
@@ -741,5 +1098,3 @@ export default function AgentTicketAgeTable({
     </div>
   );
 }
-
-//Final
